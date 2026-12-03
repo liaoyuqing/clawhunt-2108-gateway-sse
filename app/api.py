@@ -54,7 +54,8 @@ def build_app(
 
     @app.get("/healthz")
     async def healthz():
-        return {"status": "ok"}
+        # Echo where each timeout came from: "env" or "default".
+        return {"status": "ok", **effective.describe()}
 
     @app.post("/v1/chat/completions")
     async def chat_completions(

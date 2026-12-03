@@ -1,5 +1,5 @@
 scenario | passed | detail
-PASS | True | AC2 elapsed=15.00s code=TTFT_TIMEOUT log_status=ttft_timeout log_total_ms=15000ms budget=15000ms
-PASS | True | AC3 elapsed=1.02s cancelled=True log_status=client_cancelled
+PASS | True | AC2 elapsed=15.02s code=TTFT_TIMEOUT log_status=ttft_timeout log_total_ms=15015ms budget=15000ms source=default
+PASS | True | AC3 elapsed=1.00s cancelled=True log_status=client_cancelled
 
 RESULT: PASS

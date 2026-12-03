@@ -1,10 +1,15 @@
 """Real-timing evidence for AC2 and AC3 using the shipped default clocks.
 
-AC2 uses the DEFAULT first-token timeout (15000 ms) against a mock whose first
-token is delayed 20 s, and measures the real wall-clock time until the terminal
-error frame. AC3 disconnects a client 1.0 s into a slow stream and checks the
-upstream observed the cancellation. This is slower than the unit tests on
-purpose: it proves the literal acceptance wording with the real defaults.
+The case runners below are importable on purpose: the standard suite replays the
+same production path with scaled clocks (tests/test_real_timing_offline.py), so
+AC2 and AC3 are reproducible offline and not only through this script.
+
+AC2 uses the documented first-token timeout (15000 ms, taken from the config
+default rather than from the shell) against a mock whose first token is delayed
+20 s, and measures the wall-clock time until the terminal error frame. AC3
+disconnects a client 1.0 s into a slow stream and checks the upstream observed
+the cancellation. This is slower than the unit tests on purpose: it proves the
+literal acceptance wording with the real defaults.
 """
 
 from __future__ import annotations
@@ -17,10 +22,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.config import load_gateway_settings  # noqa: E402
+from app.config import GatewaySettings, load_gateway_settings  # noqa: E402
 from app.gateway.sse import SSEGateway  # noqa: E402
 from app.gateway.upstream import RecordingUpstream, SlowUpstreamMock  # noqa: E402
 from app.usage import InMemorySink  # noqa: E402
+
+WITHIN = "within"
+OVER = "over"
+
+
+def classify_ttft(ttft_ms: int | None, limit_ms: int) -> str:
+    """Classify an observed first-token delay against the TTFT budget."""
+    if ttft_ms is None or ttft_ms >= limit_ms:
+        return OVER
+    return WITHIN
 
 
 def parse_sse(raw: bytes):
@@ -39,6 +54,8 @@ def parse_sse(raw: bytes):
 
 
 class DcRequest:
+    """Client stub whose is_disconnected() flips after N seconds."""
+
     def __init__(self, after):
         self._after = after
         self._start = time.monotonic()
@@ -51,44 +68,125 @@ async def drain(gw, req):
     return [c async for c in gw.relay("hi", req)]
 
 
-async def ac2_real():
-    # The shipped default first-token timeout (15000 ms) and total ceiling (120000 ms).
-    settings = load_gateway_settings({"GW_TTFT_TIMEOUT_MS": "15000", "GW_STREAM_MAX_MS": "120000"})
-    assert settings.ttft_timeout_ms == 15000
-    mock = SlowUpstreamMock(first_token_delay=20.0, chunks=["late"])
+def settings_for(*, ttft_ms: int | None = None, stream_max_ms: int | None = None) -> GatewaySettings:
+    """Build settings with only the values a case wants to pin."""
+    env: dict[str, str] = {}
+    if ttft_ms is not None:
+        env["GW_TTFT_TIMEOUT_MS"] = str(ttft_ms)
+    if stream_max_ms is not None:
+        env["GW_STREAM_MAX_MS"] = str(stream_max_ms)
+    return load_gateway_settings(env)
+
+
+async def run_ttft_case(
+    *,
+    budget_ms: int,
+    first_token_delay: float,
+    chunks: list[str] | None = None,
+    stream_max_ms: int = 5000,
+    poll_interval: float = 0.01,
+) -> dict:
+    """Drive the production relay until the first-token deadline fires."""
+    settings = settings_for(ttft_ms=budget_ms, stream_max_ms=stream_max_ms)
+    mock = SlowUpstreamMock(first_token_delay=first_token_delay, chunks=chunks or ["late"])
     sink = InMemorySink()
-    gw = SSEGateway(primary=mock, ttft_timeout_seconds=settings.ttft_timeout_seconds,
-                    stream_max_seconds=settings.stream_max_seconds, sink=sink, poll_interval=0.1)
+    gateway = SSEGateway(
+        primary=mock,
+        ttft_timeout_seconds=settings.ttft_timeout_seconds,
+        stream_max_seconds=settings.stream_max_seconds,
+        sink=sink,
+        poll_interval=poll_interval,
+    )
     started = time.monotonic()
-    frames = await drain(gw, None)
+    frames = await drain(gateway, None)
     elapsed = time.monotonic() - started
     parsed = parse_sse(b"".join(frames))
-    err = [f for f in parsed if f["event"] == "error"]
-    code = json.loads(err[0]["data"])["code"] if err else None
-    ok = (code == "TTFT_TIMEOUT" and 14.5 <= elapsed <= 16.5 and sink.last().status == "ttft_timeout")
-    detail = "elapsed=%.2fs code=%s log_status=%s log_total_ms=%sms budget=15000ms" % (
-        elapsed, code, sink.last().status, sink.last().total_ms
+    errors = [f for f in parsed if f["event"] == "error"]
+    code = json.loads(errors[0]["data"])["code"] if errors else None
+    record = sink.last()
+    ttft_ms = record.total_ms if record is not None else None
+    return {
+        "settings": settings,
+        "frames": parsed,
+        "code": code,
+        "elapsed": elapsed,
+        "ttft_ms": ttft_ms,
+        "classification": classify_ttft(ttft_ms, budget_ms),
+        "status": record.status if record is not None else None,
+    }
+
+
+async def run_disconnect_case(
+    *,
+    disconnect_after: float = 1.0,
+    chunks: int = 30,
+    chunk_interval: float = 0.2,
+    ttft_ms: int | None = 15000,
+    stream_max_ms: int = 120000,
+    poll_interval: float = 0.05,
+) -> dict:
+    """Disconnect a client mid-stream and report the cancellation evidence."""
+    inner = SlowUpstreamMock(chunks=["x"] * chunks, chunk_interval=chunk_interval)
+    recorder = RecordingUpstream(inner)
+    settings = settings_for(ttft_ms=ttft_ms, stream_max_ms=stream_max_ms)
+    sink = InMemorySink()
+    gateway = SSEGateway(
+        primary=recorder,
+        ttft_timeout_seconds=settings.ttft_timeout_seconds,
+        stream_max_seconds=settings.stream_max_seconds,
+        sink=sink,
+        poll_interval=poll_interval,
+    )
+    started = time.monotonic()
+    await drain(gateway, DcRequest(disconnect_after))
+    elapsed = time.monotonic() - started
+    record = sink.last()
+    return {
+        "elapsed": elapsed,
+        "cancelled": recorder.cancelled,
+        "closed": inner.closed,
+        "status": record.status if record is not None else None,
+    }
+
+
+async def ac2_real():
+    # No environment overrides: the documented defaults must be in force.
+    settings = load_gateway_settings({})
+    case = await run_ttft_case(
+        budget_ms=settings.ttft_timeout_ms,
+        first_token_delay=20.0,
+        stream_max_ms=settings.stream_max_ms,
+        poll_interval=0.1,
+    )
+    ok = (
+        case["code"] == "TTFT_TIMEOUT"
+        and 14.5 <= case["elapsed"] <= 16.5
+        and case["status"] == "ttft_timeout"
+        and case["classification"] == OVER
+    )
+    detail = "elapsed=%.2fs code=%s log_status=%s log_total_ms=%sms budget=%dms source=%s" % (
+        case["elapsed"], case["code"], case["status"], case["ttft_ms"],
+        settings.ttft_timeout_ms, settings.ttft_source,
     )
     return ok, "AC2 " + detail
 
 
 async def ac3_real():
-    inner = SlowUpstreamMock(chunks=["x"] * 30, chunk_interval=0.2)
-    rec = RecordingUpstream(inner)
-    sink = InMemorySink()
-    gw = SSEGateway(primary=rec, ttft_timeout_seconds=15.0, stream_max_seconds=120.0, sink=sink, poll_interval=0.05)
-    started = time.monotonic()
-    await drain(gw, DcRequest(1.0))
-    elapsed = time.monotonic() - started
-    ok = (rec.cancelled is True and sink.last().status == "client_cancelled" and elapsed <= 2.0)
-    detail = "elapsed=%.2fs cancelled=%s log_status=%s" % (elapsed, rec.cancelled, sink.last().status)
+    case = await run_disconnect_case(disconnect_after=1.0)
+    ok = (
+        case["cancelled"] is True
+        and case["closed"] is True
+        and case["status"] == "client_cancelled"
+        and case["elapsed"] <= 2.0
+    )
+    detail = "elapsed=%.2fs cancelled=%s log_status=%s" % (
+        case["elapsed"], case["cancelled"], case["status"],
+    )
     return ok, "AC3 " + detail
 
 
 async def main() -> int:
-    rows = []
-    rows.append(await ac2_real())
-    rows.append(await ac3_real())
+    rows = [await ac2_real(), await ac3_real()]
     lines = ["scenario | passed | detail"]
     ok = True
     for passed, detail in rows:
@@ -105,4 +203,3 @@ async def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(asyncio.run(main()))
-
