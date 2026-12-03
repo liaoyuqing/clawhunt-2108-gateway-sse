@@ -1,0 +1,10 @@
+ac | item | expected | actual | evidence
+AC1 | last frame data | [DONE] | [DONE] | docs/checks/ac-states.log | PASS
+AC2 | error frame code | TTFT_TIMEOUT | TTFT_TIMEOUT | docs/checks/ac-states.log | PASS
+AC2 | elapsed_below_half_second | lt0.5 | 0.203s | docs/checks/ac-states.log | PASS
+AC3 | upstream cancelled | True | True | docs/checks/ac-states.log | PASS
+AC3 | call_log status | client_cancelled | client_cancelled | docs/checks/ac-states.log | PASS
+AC4 | primary vendor calls | 1 | 1 | docs/checks/ac-states.log | PASS
+AC4 | secondary vendor calls | 0 | 0 | docs/checks/ac-states.log | PASS
+
+RESULT: PASS
